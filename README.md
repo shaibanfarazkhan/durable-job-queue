@@ -7,16 +7,17 @@ letters.
 
 ## Architecture
 
-```text
-Client ──POST /jobs──> FastAPI ──transaction──> PostgreSQL
-                         │                          ▲
-                         ├──GET /jobs/{id}           │
-                         ├──GET /stats               │
-                         └──GET /health              │
-                                                    │
-Worker process ──SKIP LOCKED claim──> Handler ──state/heartbeat updates──┘
-       │
-       └──recovery scan: expired RUNNING lease -> RETRY or DEAD
+```mermaid
+flowchart LR
+    Client -->|POST /jobs| API[FastAPI API]
+    API -->|insert and commit| DB[(PostgreSQL)]
+    Client -->|GET /jobs/id, /stats, /health| API
+    Worker[Worker process] -->|claim with FOR UPDATE SKIP LOCKED| DB
+    Worker --> Handler[Registered handler]
+    Handler -->|result or failure| DB
+    Worker -->|process and job heartbeats| DB
+    Worker --> Recovery[Expired lease recovery]
+    Recovery -->|RETRY or DEAD| DB
 ```
 
 The API, worker, and migration command run as separate Compose services. A
@@ -43,6 +44,24 @@ curl -i http://localhost:8000/jobs \
 
 Returns `201` with `job_id`, `status`, and `created_at`. Repeating a request
 with the same idempotency key returns the existing job.
+
+Errors use one envelope and a response correlation ID:
+
+```json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "Request validation failed",
+    "details": [
+      {"location": "body.name", "message": "name must not be empty", "code": "value_error"}
+    ]
+  },
+  "request_id": "generated-correlation-id"
+}
+```
+
+Validation responses omit submitted values. The `X-Request-ID` response header
+matches the ID in the error body and corresponding JSON log event.
 
 ### Read job status
 
@@ -98,14 +117,52 @@ def register_handlers(registry: HandlerRegistry) -> None:
     registry.register("email", send_email)
 ```
 
+The worker fails fast when the module is unset or registers no handlers. This
+prevents a default worker from consuming jobs it cannot execute.
+
 Worker flow:
 
-1. Refresh the worker process heartbeat and reclaim expired job leases.
-2. Claim the highest priority due job atomically.
-3. Record an attempt, execute the registered handler, and refresh the job lease
-   while the handler runs.
-4. Persist success or failure. On failure, schedule exponential backoff or
-   create a dead-letter record once `MAX_ATTEMPTS` is reached.
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant DB as PostgreSQL
+    participant H as Handler
+    W->>DB: Upsert worker heartbeat
+    W->>DB: Recover expired RUNNING jobs
+    W->>DB: Claim due job (SKIP LOCKED)
+    DB-->>W: RUNNING job and owner
+    W->>DB: Insert attempt and increment attempts
+    W->>H: Execute payload
+    par Lease refresh
+        W->>DB: Refresh job and worker heartbeat
+    and Handler execution
+        H-->>W: Result or exception
+    end
+    alt Handler succeeds
+        W->>DB: Save result, finish attempt, mark SUCCEEDED
+    else Handler fails and attempts remain
+        W->>DB: Finish attempt, set RETRY and run_at
+    else Attempts exhausted
+        W->>DB: Finish attempt, create dead letter, mark DEAD
+    end
+```
+
+Retry flow:
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> RUNNING: atomic claim
+    RUNNING --> SUCCEEDED: handler returns
+    RUNNING --> RETRY: handler fails, attempts remain
+    RETRY --> RUNNING: due retry claimed
+    RUNNING --> DEAD: attempts exhausted or worker lease expires at limit
+```
+
+On a handler exception, the worker records the failure and schedules
+exponential backoff. When attempts are exhausted, it stores the final error and
+payload in the dead-letter table. A crashed worker leaves a `RUNNING` lease;
+recovery closes its unfinished attempt and requeues or dead-letters it.
 
 Retry delay is `RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1)`. Current retry
 backoff has no jitter or maximum cap. A worker interrupted while executing is
@@ -116,7 +173,7 @@ recovered after the heartbeat timeout; execution can therefore happen again.
 Requirements: Python 3.11, [uv](https://docs.astral.sh/uv/), and PostgreSQL 15.
 
 ```powershell
-uv sync --all-groups
+uv sync --locked --all-groups
 $env:DATABASE_URL = "postgresql+asyncpg://durable_job_queue:durable_job_queue@localhost:5432/durable_job_queue"
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
@@ -151,6 +208,26 @@ Configure retry and worker behavior with `MAX_ATTEMPTS`,
 `RETRY_BASE_DELAY_SECONDS`, `WORKER_POLL_INTERVAL_SECONDS`,
 `WORKER_HEARTBEAT_INTERVAL_SECONDS`, and `WORKER_TIMEOUT_SECONDS`.
 
+| Setting | Purpose | Default |
+| --- | --- | --- |
+| `APP_NAME` | API title | `Durable Job Queue` |
+| `ENVIRONMENT` | Deployment environment | `development` |
+| `LOG_LEVEL` | Structured log threshold (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) | `INFO` |
+| `DATABASE_URL` | Async PostgreSQL connection URL | Local Compose database |
+| `MAX_ATTEMPTS` | Per-job execution attempt limit | `3` |
+| `RETRY_BASE_DELAY_SECONDS` | First exponential retry delay | `1.0` |
+| `WORKER_POLL_INTERVAL_SECONDS` | Idle worker polling interval | `1.0` |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | Worker/job lease refresh cadence | `10.0` |
+| `WORKER_TIMEOUT_SECONDS` | Lease expiry and active-worker window | `60.0` |
+| `WORKER_HANDLER_MODULE` | Module exporting `register_handlers(registry)` | unset |
+
+`WORKER_HEARTBEAT_INTERVAL_SECONDS` must be less than
+`WORKER_TIMEOUT_SECONDS`. The sample credentials in Compose are for local
+development; provide managed secrets and network controls in a deployment.
+Request, handler outcome, and worker lifecycle events are emitted as structured
+JSON to stdout. Database and unexpected API failures return sanitized error
+responses; internal details remain in server logs.
+
 ## Database migrations
 
 Compose applies Alembic migrations before starting the API and worker. To
@@ -173,6 +250,9 @@ create isolated temporary schemas. The chaos recovery test can be enabled with
 `RUN_CHAOS_TESTS=1`. The 2,000-job, multi-worker randomized shutdown soak test
 is opt-in with `RUN_SOAK_TESTS=1`; use a dedicated test database because it
 creates a large workload.
+
+`uv.lock` pins resolved dependencies. CI and Docker use locked dependency syncs,
+so dependency changes should update both `pyproject.toml` and `uv.lock`.
 
 See [DESIGN.md](DESIGN.md) for design assumptions and open questions, and
 [LIMITATIONS.md](LIMITATIONS.md) for known reliability boundaries.

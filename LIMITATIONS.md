@@ -19,12 +19,18 @@
 - **Worker heartbeats are retained indefinitely.** Old heartbeat rows are
   ignored after timeout but not pruned.
 - **The built-in worker has no job handlers.** Production deployments must
-  configure `WORKER_HANDLER_MODULE` to a module that registers their handlers.
+  configure `WORKER_HANDLER_MODULE` to a module that registers their handlers;
+  otherwise the worker exits at startup and Compose restarts it.
 - **There is no authentication, tenant isolation, rate limiting, or per-tenant
-  quota enforcement.** Place the API behind an appropriate trusted boundary.
+  quota enforcement.** `GET /jobs/{id}` can expose a persisted handler error;
+  place the API behind an appropriate trusted boundary and keep secrets out of
+  handler exception messages.
+- **Compose's database credentials are development defaults.** Production
+  deployments must supply secrets from a managed secret store and restrict
+  PostgreSQL network access.
 - **Soak testing is opt-in.** The 2,000-job randomized shutdown test requires a
   dedicated PostgreSQL test database and `RUN_SOAK_TESTS=1`; it is not part of
   the default CI run.
-- **Chaos coverage kills a worker task in-process.** It validates lease recovery
-  after abrupt task cancellation, but does not emulate host loss, kernel failure,
-  or storage/network partitions.
+- **Chaos coverage kills a worker subprocess on the same host.** It validates
+  PostgreSQL lease recovery after process termination, but does not emulate host
+  loss, kernel failure, or storage/network partitions.

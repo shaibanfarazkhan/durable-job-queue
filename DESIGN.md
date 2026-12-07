@@ -20,6 +20,10 @@
   failures. Active workers have a heartbeat inside the configured timeout.
 - `pending_jobs` includes `PENDING` and `RETRY`; `queue_depth` includes scheduled
   and currently due queued jobs.
+- API errors use a stable envelope with safe validation locations and a
+  generated request ID. JSON logs include the same request ID for correlation.
+- The worker refuses to start without a handler module that registers at least
+  one handler. This prevents consuming jobs with an empty handler registry.
 
 ## Open questions
 
