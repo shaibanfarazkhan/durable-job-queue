@@ -1,93 +1,178 @@
 # Durable Job Queue
 
-An initial service foundation for a durable asynchronous job queue. Phase 2
-defines the persisted job domain and repository layer. Phase 3 adds client job
-submission. Worker execution, retry handling, scheduling, and job retrieval
-remain out of scope. The worker service provides internal safe claims and
-terminal state transitions; no worker API or polling process is exposed.
+A PostgreSQL-backed asynchronous job queue built with Python 3.11, FastAPI,
+SQLAlchemy 2 async, Alembic, and Docker Compose. PostgreSQL is the durable
+source of truth for submissions, worker claims, attempts, retry state, and dead
+letters.
 
-## Requirements
+## Architecture
 
-- Docker Engine with Docker Compose
-- Optional for local development: Python 3.11 and [uv](https://docs.astral.sh/uv/)
+```text
+Client ──POST /jobs──> FastAPI ──transaction──> PostgreSQL
+                         │                          ▲
+                         ├──GET /jobs/{id}           │
+                         ├──GET /stats               │
+                         └──GET /health              │
+                                                    │
+Worker process ──SKIP LOCKED claim──> Handler ──state/heartbeat updates──┘
+       │
+       └──recovery scan: expired RUNNING lease -> RETRY or DEAD
+```
 
-## Run with Docker Compose
+The API, worker, and migration command run as separate Compose services. A
+worker claims one due `PENDING` or `RETRY` job using
+`SELECT ... FOR UPDATE SKIP LOCKED`, commits the claim, then runs the handler
+outside the claim transaction. Handler outcomes are committed as success,
+retry, or dead letter. A separate heartbeat task refreshes the active job lease
+while a handler is running. Workers periodically scan for expired leases and
+return abandoned jobs to the retry queue; exhausted jobs are dead-lettered.
+
+Execution is at least once. A worker may complete an external side effect and
+die before the database records success, so handlers should make external
+effects idempotent.
+
+## API
+
+### Submit a job
+
+```bash
+curl -i http://localhost:8000/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"email","payload":{"to":"person@example.com"},"priority":"NORMAL","idempotency_key":"mail-123"}'
+```
+
+Returns `201` with `job_id`, `status`, and `created_at`. Repeating a request
+with the same idempotency key returns the existing job.
+
+### Read job status
+
+```bash
+curl http://localhost:8000/jobs/JOB_UUID
+```
+
+Returns the current status, priority, schedule, attempts, result, last error,
+and execution timestamps. Returns `404` when the ID does not exist.
+
+### Read operational statistics
+
+```bash
+curl http://localhost:8000/stats
+```
+
+The response includes lifecycle totals, live workers, queue depth and scheduled
+count, oldest queued age, average queue and processing latency, unsuccessful
+attempt count, and dead-letter count. Queue latency is job creation to first
+attempt start. Processing latency is average completed attempt duration.
+`pending_jobs` includes `PENDING` and `RETRY`; `retry_count` counts unsuccessful
+attempt records, including terminal failures. These aggregates are queried
+from PostgreSQL at request time.
+
+### Check service health
+
+```bash
+curl -i http://localhost:8000/health
+```
+
+Reports database connectivity, whether at least one worker heartbeat is fresh,
+and queue depth. Returns `503` when the database is unreachable or no worker
+heartbeat is within `WORKER_TIMEOUT_SECONDS`.
+
+## Worker handlers and flow
+
+The included worker has no built-in job handlers. Set `WORKER_HANDLER_MODULE`
+to an importable Python module in the image. It must export
+`register_handlers(registry)` and register async handlers by job name:
+
+```python
+from typing import Any
+
+from app.workers.handler_registry import HandlerRegistry
+
+
+async def send_email(payload: dict[str, Any]) -> dict[str, Any]:
+    # Call the email provider using an idempotency key where supported.
+    return {"accepted": True}
+
+
+def register_handlers(registry: HandlerRegistry) -> None:
+    registry.register("email", send_email)
+```
+
+Worker flow:
+
+1. Refresh the worker process heartbeat and reclaim expired job leases.
+2. Claim the highest priority due job atomically.
+3. Record an attempt, execute the registered handler, and refresh the job lease
+   while the handler runs.
+4. Persist success or failure. On failure, schedule exponential backoff or
+   create a dead-letter record once `MAX_ATTEMPTS` is reached.
+
+Retry delay is `RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1)`. Current retry
+backoff has no jitter or maximum cap. A worker interrupted while executing is
+recovered after the heartbeat timeout; execution can therefore happen again.
+
+## Local setup
+
+Requirements: Python 3.11, [uv](https://docs.astral.sh/uv/), and PostgreSQL 15.
+
+```powershell
+uv sync --all-groups
+$env:DATABASE_URL = "postgresql+asyncpg://durable_job_queue:durable_job_queue@localhost:5432/durable_job_queue"
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload
+```
+
+Run a local worker from a second terminal after configuring the same database
+URL and handler module:
+
+```powershell
+$env:WORKER_HANDLER_MODULE = "myapp.handlers"
+uv run python -m app.workers.runner
+```
+
+## Docker Compose
+
+Copy `.env.example` to `.env`, configure `WORKER_HANDLER_MODULE` to a module
+included in the image, then start PostgreSQL, migrations, API, and worker:
 
 ```bash
 docker compose up --build
 ```
 
-The API listens at <http://localhost:8000>. Check <http://localhost:8000/health>
-for the liveness response. PostgreSQL data is stored in the named
-`postgres_data` volume.
-
-To stop the services, press `Ctrl+C` and run `docker compose down`. The database
-volume is preserved. Copy `.env.example` to `.env` to override the Compose
-defaults.
-
-## Local development
+The API listens at <http://localhost:8000>. Stop with `Ctrl+C`, then run
+`docker compose down`; the named PostgreSQL volume is preserved. Compose starts
+one worker by default. Scale workers with:
 
 ```bash
-uv sync --all-groups
-uv run uvicorn app.main:app --reload
+docker compose up --build --scale worker=4
 ```
 
-The local `DATABASE_URL` must point to a reachable PostgreSQL 15 instance. In
-Compose, the `db` hostname is supplied automatically.
-
-The job submission endpoint is `POST /jobs`:
-
-```json
-{
-  "name": "send-email",
-  "payload": {"to": "person@example.com"},
-  "priority": "NORMAL",
-  "idempotency_key": "request-123"
-}
-```
-
-It returns HTTP 201 with `job_id`, `status`, and `created_at`. Repeating a
-request with the same idempotency key returns the original job response.
-`MAX_ATTEMPTS` configures the attempt limit assigned to newly submitted jobs.
+Configure retry and worker behavior with `MAX_ATTEMPTS`,
+`RETRY_BASE_DELAY_SECONDS`, `WORKER_POLL_INTERVAL_SECONDS`,
+`WORKER_HEARTBEAT_INTERVAL_SECONDS`, and `WORKER_TIMEOUT_SECONDS`.
 
 ## Database migrations
 
-Compose runs `alembic upgrade head` after PostgreSQL becomes healthy and before
-the API starts. The migration history keeps the original empty baseline and
-adds the `jobs`, `job_attempts`, and `dead_letter_jobs` tables in the next
-revision. Generate and apply later schema revisions with:
+Compose applies Alembic migrations before starting the API and worker. To
+upgrade manually:
 
 ```bash
-uv run alembic revision --autogenerate -m "describe schema change"
 uv run alembic upgrade head
 ```
 
-The repository flushes changes into the caller's transaction and does not
-commit it. This keeps transaction boundaries with the application service or
-unit of work. The database models use PostgreSQL UUID, JSONB, and native enum
-types. Relationships use explicit loading to avoid implicit I/O in async code.
-
-## Quality checks
+## Quality and stress checks
 
 ```bash
 uv run ruff check .
-uv run mypy app
-uv run pytest
+uv run mypy app alembic tests
+uv run pytest -q
 ```
 
-## Project layout
+PostgreSQL integration tests use `DURABLE_JOB_QUEUE_TEST_DATABASE_URL` and
+create isolated temporary schemas. The chaos recovery test can be enabled with
+`RUN_CHAOS_TESTS=1`. The 2,000-job, multi-worker randomized shutdown soak test
+is opt-in with `RUN_SOAK_TESTS=1`; use a dedicated test database because it
+creates a large workload.
 
-```text
-app/
-  api/          HTTP routes and dependency wiring
-  core/         Settings and cross-cutting configuration
-  db/           Async engine, session factory, and ORM base
-  models/       SQLAlchemy models
-  repositories/ Persistence access layer
-  schemas/      API request and response schemas
-  services/     Application services
-  utils/        Shared utilities
-  workers/      Background worker entry points
-alembic/        Database migration environment and revisions
-tests/          Automated tests
-```
+See [DESIGN.md](DESIGN.md) for design assumptions and open questions, and
+[LIMITATIONS.md](LIMITATIONS.md) for known reliability boundaries.

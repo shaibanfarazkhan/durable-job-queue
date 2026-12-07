@@ -82,3 +82,39 @@ class JobResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+
+
+class JobDetailResponse(BaseModel):
+    """Client-facing status and execution details for one job."""
+
+    job_id: UUID
+    name: str
+    status: JobStatus
+    priority: JobPriority
+    run_at: datetime
+    attempts: int
+    max_attempts: int
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    result: dict[str, Any] | None
+    last_error: str | None
+
+
+class JobStatsResponse(BaseModel):
+    """Dashboard-ready queue, worker, lifecycle, and latency aggregates."""
+
+    pending_jobs: int
+    running_jobs: int
+    succeeded_jobs: int
+    failed_jobs: int
+    dead_jobs: int
+    total_jobs: int
+    active_workers: int
+    queue_depth: int
+    scheduled_jobs: int
+    oldest_queued_age_seconds: float
+    average_queue_latency_seconds: float
+    average_processing_latency_seconds: float
+    retry_count: int
+    dead_letter_count: int

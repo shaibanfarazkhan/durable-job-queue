@@ -1,12 +1,18 @@
 """Job submission HTTP route."""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
-from app.schemas.jobs import CreateJobRequest, CreateJobResponse
+from app.schemas.jobs import (
+    CreateJobRequest,
+    CreateJobResponse,
+    JobDetailResponse,
+)
+from app.services.job_query_service import JobQueryService
 from app.services.job_service import JobRunAtInPastError, JobService
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -25,3 +31,18 @@ async def submit_job(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(error),
         ) from error
+
+
+@router.get("/{job_id}", response_model=JobDetailResponse)
+async def get_job(
+    job_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> JobDetailResponse:
+    """Return a job's current status details."""
+    job = await JobQueryService(session).get_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found",
+        )
+    return job

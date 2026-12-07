@@ -48,3 +48,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "chaos: worker interruption and recovery tests; enable with RUN_CHAOS_TESTS=1",
+    "soak: high-volume worker tests; enable with RUN_SOAK_TESTS=1",
+]

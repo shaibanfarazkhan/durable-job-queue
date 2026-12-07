@@ -17,9 +17,17 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.db.base import Base
-from app.models import Job, JobPriority, JobStatus
+from app.models import (
+    DeadLetterJob,
+    Job,
+    JobAttempt,
+    JobPriority,
+    JobStatus,
+    WorkerHeartbeat,
+)
 from app.models.job import utc_now
 from app.repositories.job_repository import JobRepository
+from app.services.recovery_service import RecoveryService
 from app.services.worker_service import InvalidJobTransitionError, WorkerService
 
 TEST_DATABASE_URL = os.environ.get("DURABLE_JOB_QUEUE_TEST_DATABASE_URL")
@@ -82,7 +90,7 @@ def test_claim_query_uses_postgresql_skip_locked_and_ordering() -> None:
     sql = asyncio.run(inspect_query())
 
     assert "FOR UPDATE SKIP LOCKED" in sql
-    assert "jobs.status =" in sql
+    assert "jobs.status IN" in sql
     assert "jobs.run_at <= now()" in sql
     assert sql.index("CASE") < sql.index("jobs.run_at ASC")
     assert sql.index("jobs.run_at ASC") < sql.index("jobs.created_at ASC")
@@ -237,7 +245,13 @@ def test_success_and_failure_lifecycle_transitions(
     async def exercise() -> None:
         async with worker_sessions() as session:
             succeeded = Job(name="succeeded", payload={}, run_at=utc_now())
-            failed = Job(name="failed", payload={}, run_at=utc_now())
+            failed = Job(
+                name="failed",
+                payload={},
+                run_at=utc_now(),
+                attempts=1,
+                max_attempts=3,
+            )
             session.add_all([succeeded, failed])
             await session.commit()
             succeeded_id = succeeded.id
@@ -264,9 +278,10 @@ def test_success_and_failure_lifecycle_transitions(
             failed_job = await service.mark_failed(
                 failed_id, "worker-b", "delivery failed"
             )
-        assert failed_job.status is JobStatus.FAILED
+        assert failed_job.status is JobStatus.RETRY
         assert failed_job.error_message == "delivery failed"
-        assert failed_job.completed_at is not None
+        assert failed_job.completed_at is None
+        assert failed_job.worker_id is None
 
     asyncio.run(exercise())
 
@@ -300,5 +315,146 @@ def test_invalid_lifecycle_transitions_are_rejected(
         async with worker_sessions() as session:
             with pytest.raises(InvalidJobTransitionError):
                 await WorkerService(session).mark_running(pending_id, "worker-a")
+
+    asyncio.run(exercise())
+
+
+def test_recovery_requeues_jobs_with_expired_heartbeats(
+    worker_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def exercise() -> None:
+        stale_time = utc_now() - timedelta(minutes=5)
+        async with worker_sessions() as session:
+            job = Job(
+                name="stale",
+                payload={"value": 1},
+                status=JobStatus.RUNNING,
+                worker_id="worker-stale",
+                claimed_at=stale_time,
+                heartbeat_at=stale_time,
+                attempts=1,
+                max_attempts=3,
+            )
+            session.add(job)
+            await session.flush()
+            from app.models import JobAttempt
+
+            attempt = JobAttempt(
+                job_id=job.id,
+                worker_id="worker-stale",
+                started_at=stale_time,
+            )
+            session.add(attempt)
+            await session.commit()
+            job_id = job.id
+            attempt_id = attempt.id
+
+        async with worker_sessions() as session:
+            reclaimed = await RecoveryService(
+                session, timeout_seconds=30
+            ).reclaim_expired_jobs()
+        assert reclaimed == 1
+
+        async with worker_sessions() as session:
+            recovered_job = await session.get(Job, job_id)
+            recovered_attempt = await session.get(JobAttempt, attempt_id)
+        assert recovered_job is not None
+        assert recovered_job.status is JobStatus.RETRY
+        assert recovered_job.worker_id is None
+        assert recovered_job.heartbeat_at is None
+        assert recovered_job.error_message is not None
+        assert recovered_attempt is not None
+        assert recovered_attempt.success is False
+        assert recovered_attempt.finished_at is not None
+
+    asyncio.run(exercise())
+
+
+def test_recovery_keeps_recently_heartbeat_jobs_running(
+    worker_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def exercise() -> None:
+        async with worker_sessions() as session:
+            job = Job(
+                name="active",
+                payload={},
+                status=JobStatus.RUNNING,
+                worker_id="worker-active",
+                claimed_at=utc_now() - timedelta(minutes=5),
+                heartbeat_at=utc_now(),
+            )
+            session.add(job)
+            await session.commit()
+            job_id = job.id
+
+        async with worker_sessions() as session:
+            reclaimed = await RecoveryService(
+                session, timeout_seconds=30
+            ).reclaim_expired_jobs()
+        assert reclaimed == 0
+
+        async with worker_sessions() as session:
+            unchanged = await session.get(Job, job_id)
+        assert unchanged is not None
+        assert unchanged.status is JobStatus.RUNNING
+
+    asyncio.run(exercise())
+
+
+def test_operational_metrics_cover_latency_retries_workers_and_queue(
+    worker_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def exercise() -> None:
+        now = utc_now()
+        queued_job = Job(
+            name="queued",
+            payload={},
+            status=JobStatus.PENDING,
+            created_at=now - timedelta(seconds=60),
+            run_at=now + timedelta(seconds=120),
+        )
+        completed_job = Job(
+            name="completed",
+            payload={},
+            status=JobStatus.DEAD,
+            created_at=now - timedelta(seconds=10),
+        )
+        async with worker_sessions() as session:
+            session.add_all(
+                [queued_job, completed_job, WorkerHeartbeat(worker_id="live-worker")]
+            )
+            await session.flush()
+            session.add(
+                JobAttempt(
+                    job_id=completed_job.id,
+                    worker_id="worker-old",
+                    started_at=now - timedelta(seconds=8),
+                    finished_at=now - timedelta(seconds=5),
+                    success=False,
+                    error_message="failed",
+                )
+            )
+            session.add(
+                DeadLetterJob(
+                    original_job_id=completed_job.id,
+                    payload={},
+                    final_error="failed",
+                )
+            )
+            await session.commit()
+
+        async with worker_sessions() as session:
+            metrics = await JobRepository(session).operational_metrics(60)
+
+        assert metrics["active_workers"] == 1
+        assert metrics["queue_depth"] == 1
+        assert metrics["scheduled_jobs"] == 1
+        assert 59 <= metrics["oldest_queued_age_seconds"] <= 62
+        assert metrics["average_queue_latency_seconds"] == pytest.approx(2, abs=0.1)
+        assert metrics["average_processing_latency_seconds"] == pytest.approx(
+            3, abs=0.1
+        )
+        assert metrics["retry_count"] == 1
+        assert metrics["dead_letter_count"] == 1
 
     asyncio.run(exercise())

@@ -175,3 +175,17 @@ class DeadLetterJob(Base):
     )
 
     original_job: Mapped[Job] = relationship(back_populates="dead_letter", lazy="raise")
+
+
+class WorkerHeartbeat(Base):
+    """Most recent liveness signal emitted by a worker process."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=func.now(),
+    )

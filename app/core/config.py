@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     environment: Literal["development", "testing", "production"] = "development"
     log_level: str = "INFO"
     max_attempts: int = Field(default=3, ge=1)
+    retry_base_delay_seconds: float = Field(default=1.0, ge=0)
+    worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    worker_heartbeat_interval_seconds: float = Field(default=10.0, gt=0)
+    worker_timeout_seconds: float = Field(default=60.0, gt=0)
+    worker_handler_module: str | None = None
     database_url: str = (
         "postgresql+asyncpg://durable_job_queue:durable_job_queue"
         "@localhost:5432/durable_job_queue"

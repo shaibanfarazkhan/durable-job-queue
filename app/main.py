@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api.routes import health, jobs
+from app.api.routes import health, jobs, stats
 from app.core.config import get_settings
 from app.db.session import dispose_engine
 
@@ -22,3 +22,4 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.include_router(health.router)
 app.include_router(jobs.router)
+app.include_router(stats.router)

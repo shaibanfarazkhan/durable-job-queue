@@ -159,8 +159,8 @@ def test_alembic_migration_compiles_for_postgresql() -> None:
     assert "CREATE TABLE jobs" in result.stdout
     assert "CREATE TABLE job_attempts" in result.stdout
     assert "CREATE TABLE dead_letter_jobs" in result.stdout
-    assert 'ADD COLUMN worker_id VARCHAR(255)' in result.stdout
-    assert 'ADD COLUMN claimed_at TIMESTAMP WITH TIME ZONE' in result.stdout
-    assert 'ADD COLUMN heartbeat_at TIMESTAMP WITH TIME ZONE' in result.stdout
+    assert "ADD COLUMN worker_id VARCHAR(255)" in result.stdout
+    assert "ADD COLUMN claimed_at TIMESTAMP WITH TIME ZONE" in result.stdout
+    assert "ADD COLUMN heartbeat_at TIMESTAMP WITH TIME ZONE" in result.stdout
     assert "JSONB" in result.stdout
     assert "uq_jobs_idempotency_key" in result.stdout
