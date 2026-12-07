@@ -1,8 +1,9 @@
 """Service and dependency health endpoint."""
 
+import logging
 from typing import Annotated, Literal, TypedDict
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +13,7 @@ from app.db.session import get_session
 from app.repositories.job_repository import JobRepository
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class HealthResponse(TypedDict):
@@ -23,8 +25,13 @@ class HealthResponse(TypedDict):
     queue_depth: int | None
 
 
-@router.get("/health", response_model=HealthResponse)
+@router.get(
+    "/health",
+    response_model=HealthResponse,
+    responses={503: {"model": HealthResponse, "description": "Service degraded"}},
+)
 async def health_check(
+    request: Request,
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> HealthResponse:
@@ -38,6 +45,10 @@ async def health_check(
         )
         queue_depth = await repository.queue_depth()
     except SQLAlchemyError:
+        logger.exception(
+            "health_check_database_unavailable",
+            extra={"request_id": getattr(request.state, "request_id", None)},
+        )
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return {
             "status": "degraded",

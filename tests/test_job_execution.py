@@ -9,11 +9,13 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.models import DeadLetterJob, Job, JobAttempt, JobPriority, JobStatus
 from app.models.job import utc_now
 from app.services import job_executor_service, worker_service
 from app.services.retry_policy import ExponentialBackoffPolicy
 from app.services.worker_service import WorkerService
+from app.workers import runner
 from app.workers.handler_registry import (
     HandlerNotRegisteredError,
     HandlerRegistry,
@@ -255,10 +257,24 @@ def test_handler_registration_accepts_named_handlers() -> None:
     registry.register("resize_image", handler)
 
     assert registry.get("resize_image") is handler
+    assert len(registry) == 1
     with pytest.raises(HandlerNotRegisteredError):
         registry.get("unregistered")
     with pytest.raises(ValueError):
         registry.register("resize_image", handler)
+
+
+def test_worker_process_requires_explicit_handler_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        runner,
+        "get_settings",
+        lambda: Settings(worker_handler_module=None),
+    )
+
+    with pytest.raises(RuntimeError, match="WORKER_HANDLER_MODULE"):
+        runner.create_handler_registry()
 
 
 def test_exponential_backoff_calculation() -> None:

@@ -25,6 +25,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      DATABASE_URL: postgresql+asyncpg://durable_job_queue:durable_job_queue@localhost:5432/durable_job_queue_test
       DURABLE_JOB_QUEUE_TEST_DATABASE_URL: postgresql+asyncpg://durable_job_queue:durable_job_queue@localhost:5432/durable_job_queue_test
       RUN_CHAOS_TESTS: "1"
       RUN_SOAK_TESTS: "0"
@@ -37,7 +38,9 @@ jobs:
         with:
           enable-cache: true
       - name: Install dependencies
-        run: uv sync --all-groups
+        run: uv sync --locked --all-groups
+      - name: Apply database migrations
+        run: uv run alembic upgrade head
       - name: Ruff
         run: uv run ruff check .
       - name: Mypy

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
@@ -153,7 +154,41 @@ def test_get_job_returns_404_when_missing(
     response = client.get(f"/jobs/{uuid4()}")
 
     assert response.status_code == 404
-    assert response.json() == {"detail": "Job not found"}
+    assert response.json()["error"] == {
+        "code": "not_found",
+        "message": "Job not found",
+    }
+    assert response.json()["request_id"] == response.headers["x-request-id"]
+
+
+def test_database_errors_use_sanitized_api_error_envelope(
+    query_client: tuple[TestClient, list[Job]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, jobs = query_client
+    job = make_job(JobStatus.PENDING)
+    jobs.append(job)
+
+    async def fail_query(
+        _repository: InMemoryJobQueryRepository,
+        _job_id: object,
+    ) -> None:
+        raise SQLAlchemyError("internal database detail")
+
+    monkeypatch.setattr(
+        InMemoryJobQueryRepository,
+        "get_with_started_at",
+        fail_query,
+    )
+
+    response = client.get(f"/jobs/{job.id}")
+
+    assert response.status_code == 503
+    assert response.json()["error"] == {
+        "code": "database_unavailable",
+        "message": "The database is temporarily unavailable",
+    }
+    assert "internal database detail" not in response.text
 
 
 def test_stats_counts_each_lifecycle_group(

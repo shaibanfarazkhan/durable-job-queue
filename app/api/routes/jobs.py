@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
+from app.schemas.errors import ErrorResponse
 from app.schemas.jobs import (
     CreateJobRequest,
     CreateJobResponse,
@@ -18,7 +19,15 @@ from app.services.job_service import JobRunAtInPastError, JobService
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
-@router.post("", response_model=CreateJobResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=CreateJobResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        422: {"model": ErrorResponse, "description": "Invalid submission"},
+        503: {"model": ErrorResponse, "description": "Database unavailable"},
+    },
+)
 async def submit_job(
     request: CreateJobRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -33,7 +42,14 @@ async def submit_job(
         ) from error
 
 
-@router.get("/{job_id}", response_model=JobDetailResponse)
+@router.get(
+    "/{job_id}",
+    response_model=JobDetailResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "Job not found"},
+        503: {"model": ErrorResponse, "description": "Database unavailable"},
+    },
+)
 async def get_job(
     job_id: UUID,
     session: Annotated[AsyncSession, Depends(get_session)],

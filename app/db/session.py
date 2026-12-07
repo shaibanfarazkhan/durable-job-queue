@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import (
 from app.core.config import get_settings
 
 _engine: AsyncEngine | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
 def get_engine() -> AsyncEngine:
@@ -22,12 +23,19 @@ def get_engine() -> AsyncEngine:
     return _engine
 
 
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Return the process-wide async session factory."""
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = async_sessionmaker(
+            get_engine(), class_=AsyncSession, expire_on_commit=False
+        )
+    return _session_factory
+
+
 async def get_session() -> AsyncIterator[AsyncSession]:
     """Yield an async database session for a request."""
-    session_factory = async_sessionmaker(
-        get_engine(), class_=AsyncSession, expire_on_commit=False
-    )
-    async with session_factory() as session:
+    async with get_session_factory()() as session:
         yield session
 
 

@@ -24,7 +24,19 @@ class CreateJobRequest(BaseModel):
     run_at: AwareDatetime | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=255)
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "name": "email",
+                    "payload": {"to": "person@example.com"},
+                    "priority": "NORMAL",
+                    "idempotency_key": "email-request-123",
+                }
+            ]
+        },
+    )
 
     @field_validator("name")
     @classmethod

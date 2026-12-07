@@ -147,6 +147,10 @@ def test_invalid_request_is_rejected(job_client: tuple[TestClient, list[Job]]) -
     for request in invalid_requests:
         response = client.post("/jobs", json=request)
         assert response.status_code == 422
+        error = response.json()
+        assert error["error"]["code"] == "invalid_request"
+        assert error["request_id"] == response.headers["x-request-id"]
+        assert all("input" not in item for item in error["error"]["details"])
 
     malformed_json = client.post(
         "/jobs",
@@ -155,6 +159,7 @@ def test_invalid_request_is_rejected(job_client: tuple[TestClient, list[Job]]) -
     )
 
     assert malformed_json.status_code == 422
+    assert malformed_json.json()["error"]["code"] == "invalid_request"
     assert jobs == []
 
 
@@ -172,7 +177,7 @@ def test_run_at_in_the_past_is_rejected(
     )
 
     assert response.status_code == 422
-    assert "run_at must be in the future" in response.json()["detail"]
+    assert response.json()["error"]["message"] == "run_at must be in the future"
     assert jobs == []
 
 

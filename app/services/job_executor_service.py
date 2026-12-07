@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +13,8 @@ from app.workers.handler_registry import HandlerRegistry
 
 if TYPE_CHECKING:
     from app.services.worker_service import WorkerService
+
+logger = logging.getLogger(__name__)
 
 
 class JobExecutorService:
@@ -45,6 +48,16 @@ class JobExecutorService:
             result = await handler(current_job.payload)
         except Exception as error:
             error_message = str(error).strip() or type(error).__name__
+            logger.warning(
+                "job_handler_failed",
+                extra={
+                    "job_id": str(current_job.id),
+                    "job_name": current_job.name,
+                    "worker_id": worker_id,
+                    "attempt": current_job.attempts,
+                    "exception_type": type(error).__name__,
+                },
+            )
             return await self._worker_service.mark_failed(
                 current_job.id,
                 worker_id,
@@ -52,9 +65,19 @@ class JobExecutorService:
                 attempt_id=attempt.id,
             )
 
-        return await self._worker_service.mark_succeeded(
+        completed = await self._worker_service.mark_succeeded(
             current_job.id,
             worker_id,
             result,
             attempt_id=attempt.id,
         )
+        logger.info(
+            "job_handler_succeeded",
+            extra={
+                "job_id": str(current_job.id),
+                "job_name": current_job.name,
+                "worker_id": worker_id,
+                "attempt": current_job.attempts,
+            },
+        )
+        return completed

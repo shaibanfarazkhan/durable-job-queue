@@ -37,3 +37,7 @@ class HandlerRegistry:
             raise HandlerNotRegisteredError(
                 f"no handler is registered for job {name!r}"
             ) from error
+
+    def __len__(self) -> int:
+        """Return the number of explicitly registered handlers."""
+        return len(self._handlers)
