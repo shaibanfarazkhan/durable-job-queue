@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: durable_job_queue
+      POSTGRES_USER: durable_job_queue
+      POSTGRES_PASSWORD: durable_job_queue
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U durable_job_queue -d durable_job_queue"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  api:
+    build: .
+    environment:
+      APP_NAME: ${APP_NAME:-Durable Job Queue}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://durable_job_queue:durable_job_queue@db:5432/durable_job_queue}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://durable_job_queue:durable_job_queue@db:5432/durable_job_queue}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres_data:
