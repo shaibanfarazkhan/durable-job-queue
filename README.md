@@ -3,7 +3,8 @@
 An initial service foundation for a durable asynchronous job queue. Phase 2
 defines the persisted job domain and repository layer. Phase 3 adds client job
 submission. Worker execution, retry handling, scheduling, and job retrieval
-remain out of scope.
+remain out of scope. The worker service provides internal safe claims and
+terminal state transitions; no worker API or polling process is exposed.
 
 ## Requirements
 
